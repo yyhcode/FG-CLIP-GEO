@@ -22,6 +22,74 @@ import math
 from torchvision.ops import roi_align
 from transformers.modeling_attn_mask_utils import _prepare_4d_attention_mask
 
+def is_bbox_at_center(bbox: torch.Tensor) -> torch.Tensor:
+    """Check whether a bbox contains the image center point (0.5, 0.5).
+
+    This uses the bbox's own width/height as an adaptive threshold, following
+    the spatial relation paper's "middle" definition: |Δx| < w/2 and |Δy| < h/2.
+    Geometrically equivalent to checking x1 <= 0.5 <= x2 and y1 <= 0.5 <= y2.
+
+    Args:
+        bbox: Tensor of shape (..., 4) with format [x1, y1, x2, y2] in
+              normalised [0, 1] coordinates.
+
+    Returns:
+        Boolean tensor of shape (...).
+    """
+    return (bbox[..., 0] <= 0.5) & (bbox[..., 2] >= 0.5) & \
+           (bbox[..., 1] <= 0.5) & (bbox[..., 3] >= 0.5)
+
+
+def compute_polar_angle_diff(bbox1: torch.Tensor, bbox2: torch.Tensor) -> torch.Tensor:
+    """Compute the ground-truth polar-angle *difference* Δθ = θ₁ − θ₂.
+
+    Each θ is the polar angle of the bbox centre measured from the image
+    centre (0.5, 0.5).  The result is returned as a 2-D unit vector
+    [cos Δθ, sin Δθ] so that the cosine-similarity loss is well-defined
+    and angle wrapping is handled implicitly.
+
+    This quantity is **rotation-invariant**: if the image is rotated by α,
+    both θ₁ and θ₂ shift by +α, so Δθ = θ₁ − θ₂ remains unchanged.
+
+    Args:
+        bbox1: Tensor of shape (..., 4) with format [x1, y1, x2, y2].
+        bbox2: Tensor of shape (..., 4) with format [x1, y1, x2, y2].
+
+    Returns:
+        Tensor of shape (..., 2) containing [cos(θ₁ − θ₂), sin(θ₁ − θ₂)].
+    """
+    # Polar angle of each bbox centre from image centre (0.5, 0.5)
+    theta1 = torch.atan2((bbox1[..., 1] + bbox1[..., 3]) / 2.0 - 0.5,
+                         (bbox1[..., 0] + bbox1[..., 2]) / 2.0 - 0.5)
+    theta2 = torch.atan2((bbox2[..., 1] + bbox2[..., 3]) / 2.0 - 0.5,
+                         (bbox2[..., 0] + bbox2[..., 2]) / 2.0 - 0.5)
+    delta = theta1 - theta2
+    return torch.stack([torch.cos(delta), torch.sin(delta)], dim=-1)
+
+
+def angle_diff_from_unit_vectors(uv_a: torch.Tensor, uv_b: torch.Tensor) -> torch.Tensor:
+    """Compute [cos(θ_A − θ_B), sin(θ_A − θ_B)] from two unit vectors.
+
+    Uses the trigonometric identities:
+        cos(α − β) = cos α cos β + sin α sin β
+        sin(α − β) = sin α cos β − cos α sin β
+
+    This is fully differentiable and avoids atan2→cos/sin round-trips.
+
+    Args:
+        uv_a: Tensor (..., 2) representing [cos θ_A, sin θ_A].
+        uv_b: Tensor (..., 2) representing [cos θ_B, sin θ_B].
+
+    Returns:
+        Tensor (..., 2) containing [cos(θ_A − θ_B), sin(θ_A − θ_B)].
+    """
+    cos_a, sin_a = uv_a[..., 0], uv_a[..., 1]
+    cos_b, sin_b = uv_b[..., 0], uv_b[..., 1]
+    cos_diff = cos_a * cos_b + sin_a * sin_b
+    sin_diff = sin_a * cos_b - cos_a * sin_b
+    return torch.stack([cos_diff, sin_diff], dim=-1)
+
+
 def contrastive_loss(logits: torch.Tensor) -> torch.Tensor:
     return nn.functional.cross_entropy(logits, torch.arange(len(logits), device=logits.device))
 
@@ -80,6 +148,22 @@ class FG_CLIP2_Model(Fgclip2Model):
         self.longtext_head = nn.Linear(self.embed_dim, self.embed_dim)
         self.boxtext_head = nn.Linear(self.embed_dim, self.embed_dim)
         self.dense_feature_head = Fgclip2MultiheadAttentionPoolingHead(vision_config)
+
+        # Polar Angle Heads (per-bbox, predict absolute polar angle from image centre)
+        # Each head maps a single region feature → [cos θ, sin θ].
+        # Rotation-invariant angle *differences* are computed explicitly in forward().
+        self.vis_polar_head = nn.Sequential(
+            nn.Linear(self.embed_dim, self.embed_dim // 2),
+            nn.ReLU(),
+            nn.Linear(self.embed_dim // 2, 2),
+        )
+        self.text_polar_head = nn.Sequential(
+            nn.Linear(self.embed_dim, self.embed_dim // 2),
+            nn.ReLU(),
+            nn.Linear(self.embed_dim // 2, 2),
+        )
+        self.spatial_loss_lambda = 0.1  # tunable weight for polar spatial loss
+        self.use_spatial_loss = False   # controlled by training args
 
         # Initialize weights and apply final processing
         self.thresholds = 0.0
@@ -415,8 +499,8 @@ class FG_CLIP2_Model(Fgclip2Model):
                 )
 
 
-            bbox_text_embeds = bbox_text_outputs[1]
-            bbox_text_embeds = self.boxtext_head(bbox_text_embeds)
+            bbox_text_raw = bbox_text_outputs[1]              # save raw pooled text features for spatial head
+            bbox_text_embeds = self.boxtext_head(bbox_text_raw)
             bbox_text_embeds = bbox_text_embeds / bbox_text_embeds.norm(p=2, dim=-1, keepdim=True)
 
             bbox_image_embeds = bbox_vision_outputs
@@ -477,60 +561,168 @@ class FG_CLIP2_Model(Fgclip2Model):
             loss = loss_long+loss_short
         else:
             loss = loss_short
+            if rank == 0:
+                print(f"[Loss] total={loss.item():.4f}  "
+                      f"short={loss_short.item():.4f}  "
+                      f"(no long text)")
             return Fgclip2Output(
                 loss=loss,
             )
 
+        # Track individual loss components for logging
+        _log_loss_long = loss_long.item()
+        _log_loss_short = loss_short.item()
+        _log_loss_bbox_itcl = 0.0
+        _log_loss_bbox_rcc = 0.0
+        _log_spatial_loss = 0.0
+        _log_spatial_pairs = 0
+        _log_loss_hard_neg = 0.0
+
+        if add_box_loss:
+
+            box_loss_weight = 0.2
+            region_cc_loss_weight = 0.1
+            distill_loss_weight = 0.4
+
+            bs = box_nums.shape[0]
+            bbox_size = int(bbox_text_embeds.shape[0]/bs)
+            box_weight = torch.zeros([bs, bbox_size], device=bbox_text_embeds.device)
+            for i in range(bs):
+                valid_count = int(box_nums[i])
+                box_weight[i][:valid_count] = 1
+            box_weight = box_weight.reshape(1, bbox_text_embeds.shape[0]).squeeze()
+            select_index = box_weight.nonzero()
+            bbox_text_embeds = bbox_text_embeds[select_index,:].squeeze()
+            bbox_image_embeds = bbox_image_embeds[select_index,:].squeeze()
+
+            loss_bbox_itcl = self.pairwise_contrastive_loss(bbox_image_embeds, bbox_text_embeds, bbox_image_embeds.device, self.logit_scale_finegraind)
+            loss_bbox_rcc = self.hard_category_contrastive_loss(bbox_text_embeds)
+            loss = loss + box_loss_weight*loss_bbox_itcl + region_cc_loss_weight*loss_bbox_rcc
+            _log_loss_bbox_itcl = loss_bbox_itcl.item()
+            _log_loss_bbox_rcc = loss_bbox_rcc.item()
+
+            # --- Polar Angle Difference Loss (rotation-invariant) ---
+            # Architecture:
+            #   1. Per-bbox: vis_polar_head / text_polar_head predict absolute
+            #      polar angle [cos θ, sin θ] for each bbox (from image centre).
+            #   2. Pairwise: explicitly compute angle *difference* via
+            #      angle_diff_from_unit_vectors → [cos Δθ, sin Δθ].
+            #   3. Three-component loss aligns vis↔GT, txt↔GT, vis↔txt.
+            # The angle difference Δθ is rotation-invariant by construction.
+            if self.use_spatial_loss:
+                bbox_vis_per_img = bbox_vision_outputs.reshape(bs, bbox_size, -1)
+                bbox_txt_per_img = bbox_text_raw.reshape(bs, bbox_size, -1)
+                polar_vis_diffs, polar_txt_diffs, polar_gts = [], [], []
+
+                for _si in range(bs):
+                    _vc = int(box_nums[_si])
+                    if _vc < 2:
+                        continue
+                    _vis   = bbox_vis_per_img[_si, :_vc]      # (valid, embed_dim)
+                    _txt   = bbox_txt_per_img[_si, :_vc]      # (valid, embed_dim)
+                    _boxes = box_infos[_si, :_vc]              # (valid, 4)
+
+                    # Filter out bboxes whose geometry covers the image centre
+                    _not_center = ~is_bbox_at_center(_boxes)   # (valid,)
+                    _valid_idx = _not_center.nonzero(as_tuple=True)[0]
+                    if len(_valid_idx) < 2:
+                        continue
+
+                    # --- Per-bbox absolute angle prediction ---
+                    _vis_valid = _vis[_valid_idx]              # (V, embed_dim)
+                    _txt_valid = _txt[_valid_idx]              # (V, embed_dim)
+
+                    _vis_angles = F.normalize(
+                        self.vis_polar_head(_vis_valid), p=2, dim=-1
+                    )  # (V, 2)  ≈ [cos θ̂, sin θ̂]
+                    _txt_angles = F.normalize(
+                        self.text_polar_head(_txt_valid), p=2, dim=-1
+                    )  # (V, 2)  ≈ [cos θ̃, sin θ̃]
+
+                    # --- Build all ordered pairs (i, j), i ≠ j ---
+                    _n = len(_valid_idx)
+                    _pi, _pj = torch.meshgrid(
+                        torch.arange(_n, device=_boxes.device),
+                        torch.arange(_n, device=_boxes.device),
+                        indexing='ij')
+                    _mask = _pi != _pj
+                    _src_local = _pi[_mask]                    # indices into _valid_idx
+                    _tgt_local = _pj[_mask]
+
+                    # Explicit rotation-invariant angle differences
+                    _vis_diff = angle_diff_from_unit_vectors(
+                        _vis_angles[_src_local], _vis_angles[_tgt_local]
+                    )  # (P, 2)
+                    _txt_diff = angle_diff_from_unit_vectors(
+                        _txt_angles[_src_local], _txt_angles[_tgt_local]
+                    )  # (P, 2)
+
+                    # Ground truth Δθ = θ_src − θ_tgt (rotation-invariant)
+                    _src_global = _valid_idx[_src_local]
+                    _tgt_global = _valid_idx[_tgt_local]
+                    _gt = compute_polar_angle_diff(
+                        _boxes[_src_global], _boxes[_tgt_global]
+                    )  # (P, 2)
+
+                    polar_vis_diffs.append(_vis_diff)
+                    polar_txt_diffs.append(_txt_diff)
+                    polar_gts.append(_gt)
+
+                if len(polar_gts) > 0:
+                    _all_v  = torch.cat(polar_vis_diffs, dim=0)
+                    _all_t  = torch.cat(polar_txt_diffs, dim=0)
+                    _all_gt = torch.cat(polar_gts, dim=0).to(_all_v.dtype)
+
+                    L_vis   = torch.mean(1.0 - F.cosine_similarity(_all_v, _all_gt, dim=-1))
+                    L_text  = torch.mean(1.0 - F.cosine_similarity(_all_t, _all_gt, dim=-1))
+                    L_cross = torch.mean(1.0 - F.cosine_similarity(_all_v, _all_t, dim=-1))
+                    spatial_loss = L_vis + L_text + L_cross
+                    loss = loss + self.spatial_loss_lambda * spatial_loss
+                    _log_spatial_loss = spatial_loss.item()
+                    _log_spatial_pairs = _all_gt.shape[0]
+
+        if use_hard_neg:
+            hard_box_loss_weight = 0.5
+
+            bs = hard_nums.shape[0]
+            bbox_size = int(hard_bbox_image_embeds.shape[0]/bs)
+            box_weight = torch.zeros([bs, bbox_size], device=hard_bbox_image_embeds.device)
+            for i in range(bs):
+                valid_count = int(hard_nums[i])
+                box_weight[i][:valid_count] = 1
+            box_weight = box_weight.reshape(1, hard_bbox_image_embeds.shape[0]).squeeze()
+            select_index = box_weight.nonzero()
+            hard_bbox_image_embeds = hard_bbox_image_embeds[select_index,:].squeeze()
+            loss_bbox_hitc, threshold= self.hard_contrastive_total_loss(hard_bbox_image_embeds, hard_bbox_text_embeds, hard_bbox_text_embeds.device, self.thresholds, self.logit_scale_hardneg)
+            loss = loss + hard_box_loss_weight*loss_bbox_hitc
+            _log_loss_hard_neg = loss_bbox_hitc.item()
+        else:
+            threshold = self.thresholds
 
         try:
-            if add_box_loss:
-
-                box_loss_weight = 0.2
-                region_cc_loss_weight = 0.1
-                distill_loss_weight = 0.4
-
-                bs = box_nums.shape[0]
-                bbox_size = int(bbox_text_embeds.shape[0]/bs)
-                box_weight = torch.zeros([bs, bbox_size], device=bbox_text_embeds.device)
-                for i in range(bs):
-                    valid_count = int(box_nums[i])
-                    box_weight[i][:valid_count] = 1
-                box_weight = box_weight.reshape(1, bbox_text_embeds.shape[0]).squeeze()
-                select_index = box_weight.nonzero()
-                bbox_text_embeds = bbox_text_embeds[select_index,:].squeeze()
-                bbox_image_embeds = bbox_image_embeds[select_index,:].squeeze()
-
-                loss_bbox_itcl = self.pairwise_contrastive_loss(bbox_image_embeds, bbox_text_embeds, bbox_image_embeds.device, self.logit_scale_finegraind)
-                loss_bbox_rcc = self.hard_category_contrastive_loss(bbox_text_embeds)
-                loss = loss + box_loss_weight*loss_bbox_itcl + region_cc_loss_weight*loss_bbox_rcc
-
-
-
-            if use_hard_neg:
-                hard_box_loss_weight = 0.5
-
-                bs = hard_nums.shape[0]
-                bbox_size = int(hard_bbox_image_embeds.shape[0]/bs)
-                box_weight = torch.zeros([bs, bbox_size], device=hard_bbox_image_embeds.device)
-                for i in range(bs):
-                    valid_count = int(hard_nums[i])
-                    box_weight[i][:valid_count] = 1
-                box_weight = box_weight.reshape(1, hard_bbox_image_embeds.shape[0]).squeeze()
-                select_index = box_weight.nonzero()
-                hard_bbox_image_embeds = hard_bbox_image_embeds[select_index,:].squeeze()
-                loss_bbox_hitc, threshold= self.hard_contrastive_total_loss(hard_bbox_image_embeds, hard_bbox_text_embeds, hard_bbox_text_embeds.device, self.thresholds, self.logit_scale_hardneg)
-                loss = loss + hard_box_loss_weight*loss_bbox_hitc
-            else:
-                threshold = self.thresholds
-
             sum_threshold = self.all_reduce_threshold(threshold)
             mean_threshold = sum_threshold/self.world_size
 
             upper_bound = 10
             self.thresholds=torch.clamp(mean_threshold,0,upper_bound).item()
+        except Exception as e:
+            import warnings
+            warnings.warn(f"[FG_CLIP2] threshold sync failed: {e}")
 
-        except:
-            pass
+        # --- Unified loss logging (rank 0 only) ---
+        if rank == 0:
+            parts = [f"total={loss.item():.4f}",
+                     f"short={_log_loss_short:.4f}",
+                     f"long={_log_loss_long:.4f}"]
+            if add_box_loss:
+                parts.append(f"box_itcl={_log_loss_bbox_itcl:.4f}")
+                parts.append(f"box_rcc={_log_loss_bbox_rcc:.4f}")
+            if self.use_spatial_loss:
+                parts.append(f"spatial={_log_spatial_loss:.4f}(λ={self.spatial_loss_lambda})")
+                parts.append(f"pairs={_log_spatial_pairs}")
+            if use_hard_neg:
+                parts.append(f"hard_neg={_log_loss_hard_neg:.4f}")
+            print("[Loss] " + "  ".join(parts))
 
         return Fgclip2Output(
             loss=loss,

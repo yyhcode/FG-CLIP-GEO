@@ -97,6 +97,8 @@ class DataArguments:
     cn_pair_root: Optional[str] = field(default=None)
     cn_image_root: Optional[str] = field(default=None)
     max_num_patches: int = 0
+    use_spatial_loss: bool = field(default=False)
+    spatial_loss_weight: float = field(default=0.1)
 
 
     
@@ -565,6 +567,8 @@ def train():
 
     model.world_size = training_args.train_use_word_size
     model.loss_type = model_args.loss_type
+    model.use_spatial_loss = data_args.use_spatial_loss
+    model.spatial_loss_lambda = data_args.spatial_loss_weight
 
     data_module = make_supervised_data_module(data_args=data_args,img_preprocess=image_processor,tokenizer=tokenizer,is_naflex=training_args.naflex_train)
     
